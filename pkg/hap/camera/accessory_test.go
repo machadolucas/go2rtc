@@ -1,6 +1,7 @@
 package camera
 
 import (
+	"reflect"
 	"testing"
 
 	"github.com/AlexxIT/go2rtc/pkg/hap"
@@ -42,6 +43,10 @@ func (test testTLV8) run(t *testing.T) {
 		encoded = test.value
 	}
 	require.Equal(t, encoded, dst.Value)
+
+	again := reflect.New(reflect.TypeOf(test.actual).Elem()).Interface()
+	require.NoError(t, dst.ReadTLV8(again))
+	require.Equal(t, test.expect, again)
 }
 
 func TestAqaraG3(t *testing.T) {

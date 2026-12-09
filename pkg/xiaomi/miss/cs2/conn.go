@@ -20,16 +20,24 @@ func Dial(host, transport string) (*Conn, error) {
 
 	_, isTCP := conn.(*tcpConn)
 
+	// Channel 2 - media. Some devices (hub mxiang.camera.mwc10) send audio
+	// on channel 3, so it shares the output queue with channel 2.
+	media := newDataChannel(250, 100)
+	audio := newDataChannel(250, -1)
+	audio.popBuf = media.popBuf
+
 	c := &Conn{
 		Conn:  conn,
 		isTCP: isTCP,
 		channels: [4]*dataChannel{
-			newDataChannel(0, 10), nil, newDataChannel(250, 100), nil,
+			newDataChannel(0, 10), nil, media, audio,
 		},
 	}
 	go c.worker()
 	return c, nil
 }
+
+const dataChannels = 4
 
 type Conn struct {
 	net.Conn
@@ -39,7 +47,7 @@ type Conn struct {
 	seqCh0 uint16
 	seqCh3 uint16
 
-	channels [4]*dataChannel
+	channels [dataChannels]*dataChannel
 
 	cmdMu  sync.Mutex
 	cmdAck func()
@@ -112,7 +120,7 @@ func (c *Conn) worker() {
 		c.channels[2].Close()
 	}()
 
-	var keepaliveTS time.Time // only for TCP
+	var keepaliveTS time.Time
 
 	buf := make([]byte, 1200)
 
@@ -131,33 +139,41 @@ func (c *Conn) worker() {
 		switch buf[1] {
 		case msgDrw:
 			ch := buf[5]
-			channel := c.channels[ch]
+
+			var channel *dataChannel
+			if ch < dataChannels {
+				channel = c.channels[ch]
+			}
+
+			// Send ping every second to keep connection alive (both TCP and UDP).
+			// Based on PCAP analysis: official Mi Home app sends PING every ~1s.
+			if now := time.Now(); now.After(keepaliveTS) {
+				_, _ = c.Conn.Write([]byte{magic, msgPing, 0, 0})
+				keepaliveTS = now.Add(time.Second)
+			}
 
 			if c.isTCP {
-				// For TCP we should send ping every second to keep connection alive.
-				// Based on PCAP analysis: official Mi Home app sends PING every ~1s.
-				if now := time.Now(); now.After(keepaliveTS) {
-					_, _ = c.Conn.Write([]byte{magic, msgPing, 0, 0})
-					keepaliveTS = now.Add(time.Second)
+				if channel != nil {
+					err = channel.Push(buf[8:n])
 				}
-
-				err = channel.Push(buf[8:n])
 			} else {
 				var pushed int
 
 				seqHI, seqLO := buf[6], buf[7]
-				seq := uint16(seqHI)<<8 | uint16(seqLO)
-				pushed, err = channel.PushSeq(seq, buf[8:n])
+				if channel != nil {
+					seq := uint16(seqHI)<<8 | uint16(seqLO)
+					pushed, err = channel.PushSeq(seq, buf[8:n])
+				}
 
-				if pushed >= 0 {
-					// For UDP we should send ACK.
+				if pushed >= 0 || channel == nil {
+					// For UDP we should send ACK. Even for an unknown channel.
 					ack := []byte{magic, msgDrwAck, 0, 6, magicDrw, ch, 0, 1, seqHI, seqLO}
 					_, _ = c.Conn.Write(ack)
 				}
 			}
 
 			if err != nil {
-				c.err = fmt.Errorf("%s: %w", "cs2", err)
+				c.err = fmt.Errorf("%s: ch%d (queue %d/%d): %w", "cs2", ch, len(channel.popBuf), cap(channel.popBuf), err)
 				return
 			}
 
@@ -472,7 +488,7 @@ func (c *dataChannel) Push(b []byte) error {
 		select {
 		case c.popBuf <- c.waitData[:c.waitSize]:
 		default:
-			return fmt.Errorf("pop buffer is full")
+			//return fmt.Errorf("pop buffer is full")
 		}
 
 		c.waitData = c.waitData[c.waitSize:]

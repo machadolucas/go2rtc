@@ -277,15 +277,15 @@ func (c *Client) GetAccessories() ([]*Accessory, error) {
 		return nil, err
 	}
 
-	// important to read the body to the end - with the chunked encoding the
-	// JSON decoder can leave the last chunk for the next request
-	body, err := io.ReadAll(res.Body)
+	// important to read the body to the end, with chunked encoding
+	// json.Decoder can leave the last chunk for the next request
+	data, err := io.ReadAll(res.Body)
 	if err != nil {
 		return nil, err
 	}
 
 	var v JSONAccessories
-	if err = json.Unmarshal(body, &v); err != nil {
+	if err = json.Unmarshal(data, &v); err != nil {
 		return nil, err
 	}
 

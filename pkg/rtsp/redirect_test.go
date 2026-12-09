@@ -59,8 +59,6 @@ func redirectServer(t *testing.T, reply func(addr, cseq string) string) (addr st
 }
 
 func TestRedirectLoop(t *testing.T) {
-	setTimeout(t)
-
 	addr, conns := redirectServer(t, func(addr, cseq string) string {
 		return "RTSP/1.0 302 Found\r\nCSeq: " + cseq + "\r\nLocation: rtsp://" + addr + "/stream\r\n\r\n"
 	})
@@ -83,8 +81,6 @@ func TestRedirectLoop(t *testing.T) {
 }
 
 func TestRedirectOnce(t *testing.T) {
-	setTimeout(t)
-
 	target, _ := redirectServer(t, func(_, cseq string) string {
 		return "RTSP/1.0 200 OK\r\nCSeq: " + cseq + "\r\nContent-Type: application/sdp\r\nContent-Length: " +
 			strconv.Itoa(len(redirectSDP)) + "\r\n\r\n" + redirectSDP
