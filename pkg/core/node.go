@@ -31,6 +31,7 @@ type Node struct {
 	childs   []*Node
 	parent   *Node
 	keyframe func()
+	onMove   func(*Codec)
 
 	mu sync.Mutex
 }
@@ -80,6 +81,13 @@ func MoveNode(dst, src *Node) {
 	childs := src.childs
 	src.childs = nil
 	src.mu.Unlock()
+
+	// Queue receiver changes before exposing any attached sender to dst.
+	for _, child := range childs {
+		if child.onMove != nil {
+			child.onMove(dst.Codec)
+		}
+	}
 
 	dst.mu.Lock()
 	dst.childs = childs

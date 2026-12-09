@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/AlexxIT/go2rtc/internal/app"
@@ -18,11 +19,12 @@ import (
 func Init() {
 	var conf struct {
 		Mod struct {
-			Listen       string `yaml:"listen" json:"listen"`
-			Username     string `yaml:"username" json:"-"`
-			Password     string `yaml:"password" json:"-"`
-			DefaultQuery string `yaml:"default_query" json:"default_query"`
-			PacketSize   uint16 `yaml:"pkt_size" json:"pkt_size,omitempty"`
+			Listen         string   `yaml:"listen" json:"listen"`
+			Username       string   `yaml:"username" json:"-"`
+			Password       string   `yaml:"password" json:"-"`
+			DefaultQuery   string   `yaml:"default_query" json:"default_query"`
+			PacketSize     uint16   `yaml:"pkt_size" json:"pkt_size,omitempty"`
+			H264Continuity []string `yaml:"h264_continuity" json:"h264_continuity,omitempty"`
 		} `yaml:"rtsp"`
 	}
 
@@ -73,7 +75,7 @@ func Init() {
 			if conf.Mod.Username != "" && !conn.RemoteAddr().(*net.TCPAddr).IP.IsLoopback() {
 				c.Auth(conf.Mod.Username, conf.Mod.Password)
 			}
-			go tcpHandler(c)
+			go tcpHandler(c, conf.Mod.H264Continuity)
 		}
 	}()
 }
@@ -146,7 +148,7 @@ func rtspHandler(rawURL string) (core.Producer, error) {
 	return conn, nil
 }
 
-func tcpHandler(conn *rtsp.Conn) {
+func tcpHandler(conn *rtsp.Conn, h264Continuity []string) {
 	var name string
 	var closer func()
 
@@ -180,6 +182,7 @@ func tcpHandler(conn *rtsp.Conn) {
 			log.Debug().Str("stream", name).Msg("[rtsp] new consumer")
 
 			conn.SessionName = app.UserAgent
+			conn.H264Continuity = slices.Contains(h264Continuity, name)
 
 			query := conn.URL.Query()
 			conn.Medias = ParseQuery(query)

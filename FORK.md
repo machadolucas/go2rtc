@@ -45,6 +45,7 @@ onvif:
 rtsp:
   username: protect        # also the ONVIF login: what you type in UniFi Protect when adopting
   password: secret2
+  h264_continuity: [porch]            # keep the recorder video track across camera reconnects
   default_query: "video&audio=aac"   # give RTSP clients AAC instead of the camera's AAC-ELD
 
 streams:
@@ -63,6 +64,15 @@ homekit_client:
     porch:
       webhook: http://192.168.1.2:8123/api/webhook/porch_camera   # optional
 ```
+
+## H.264 recording through a camera reconnect
+
+`rtsp.h264_continuity` takes a list of stream names. For an RTSP client
+watching one of those streams, go2rtc keeps the same outgoing H.264 RTP
+source identifier when the camera reconnects. It resumes with parameter
+sets and a keyframe, continues the packet sequence, and advances the video
+clock by the time the camera was offline. The recording can have a gap
+while the camera is offline. The option is disabled by default.
 
 ## API examples
 

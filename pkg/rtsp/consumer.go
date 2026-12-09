@@ -1,6 +1,8 @@
 package rtsp
 
 import (
+	"time"
+
 	"github.com/AlexxIT/go2rtc/pkg/aac"
 	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/AlexxIT/go2rtc/pkg/h264"
@@ -56,7 +58,16 @@ func (c *Conn) AddTrack(media *core.Media, codec *core.Codec, track *core.Receiv
 	// save original codec to sender (can have Codec.Name = ANY)
 	sender := core.NewSender(media, codec)
 	// important to send original codec for valid IsRTP check
-	sender.Handler = c.packetWriter(track.Codec, channel, codec.PayloadType)
+	if c.H264Continuity && c.mode == core.ModePassiveConsumer && track.Codec.Name == core.CodecH264 && track.Codec.IsRTP() {
+		handoff := &h264Handoff{mtu: c.PacketSize, newWriter: func() core.HandlerFunc {
+			return c.rtpWriter(true, channel, codec.PayloadType)
+		}, now: time.Now, playing: c.playOK.Load}
+		handoff.reset(track.Codec)
+		sender.Handler = handoff.handle
+		sender.OnSourceChange(handoff.reset)
+	} else {
+		sender.Handler = c.packetWriter(track.Codec, channel, codec.PayloadType)
+	}
 
 	if c.mode == core.ModeActiveProducer && track.Codec.Name == core.CodecPCMA {
 		// Fix Reolink Doorbell https://github.com/AlexxIT/go2rtc/issues/331
@@ -78,10 +89,39 @@ const (
 )
 
 func (c *Conn) packetWriter(codec *core.Codec, channel, payloadType uint8) core.HandlerFunc {
+	handlerFunc := c.rtpWriter(codec.IsVideo(), channel, payloadType)
+
+	if !codec.IsRTP() {
+		switch codec.Name {
+		case core.CodecH264:
+			handlerFunc = h264.RTPPay(c.PacketSize, handlerFunc)
+		case core.CodecH265:
+			handlerFunc = h265.RTPPay(c.PacketSize, handlerFunc)
+		case core.CodecAAC:
+			handlerFunc = aac.RTPPay(handlerFunc)
+		case core.CodecJPEG:
+			handlerFunc = mjpeg.RTPPay(handlerFunc)
+		}
+	} else if codec.Name == core.CodecPCML {
+		handlerFunc = pcm.LittleToBig(handlerFunc)
+	} else if c.PacketSize != 0 {
+		switch codec.Name {
+		case core.CodecH264:
+			handlerFunc = h264.RTPPay(c.PacketSize, handlerFunc)
+			handlerFunc = h264.RTPDepay(codec, handlerFunc)
+		case core.CodecH265:
+			handlerFunc = h265.RTPPay(c.PacketSize, handlerFunc)
+			handlerFunc = h265.RTPDepay(codec, handlerFunc)
+		}
+	}
+
+	return handlerFunc
+}
+
+func (c *Conn) rtpWriter(video bool, channel, payloadType uint8) core.HandlerFunc {
 	var buf []byte
 	var n int
 
-	video := codec.IsVideo()
 	if video {
 		buf = make([]byte, startVideoBuf)
 	} else {
@@ -96,7 +136,7 @@ func (c *Conn) packetWriter(codec *core.Codec, channel, payloadType uint8) core.
 		n = 0
 	}
 
-	handlerFunc := func(packet *rtp.Packet) {
+	return func(packet *rtp.Packet) {
 		if c.state.Load() == StateNone {
 			return
 		}
@@ -151,32 +191,6 @@ func (c *Conn) packetWriter(codec *core.Codec, channel, payloadType uint8) core.
 
 		flushBuf()
 	}
-
-	if !codec.IsRTP() {
-		switch codec.Name {
-		case core.CodecH264:
-			handlerFunc = h264.RTPPay(c.PacketSize, handlerFunc)
-		case core.CodecH265:
-			handlerFunc = h265.RTPPay(c.PacketSize, handlerFunc)
-		case core.CodecAAC:
-			handlerFunc = aac.RTPPay(handlerFunc)
-		case core.CodecJPEG:
-			handlerFunc = mjpeg.RTPPay(handlerFunc)
-		}
-	} else if codec.Name == core.CodecPCML {
-		handlerFunc = pcm.LittleToBig(handlerFunc)
-	} else if c.PacketSize != 0 {
-		switch codec.Name {
-		case core.CodecH264:
-			handlerFunc = h264.RTPPay(c.PacketSize, handlerFunc)
-			handlerFunc = h264.RTPDepay(codec, handlerFunc)
-		case core.CodecH265:
-			handlerFunc = h265.RTPPay(c.PacketSize, handlerFunc)
-			handlerFunc = h265.RTPDepay(codec, handlerFunc)
-		}
-	}
-
-	return handlerFunc
 }
 
 func (c *Conn) writeInterleavedData(data []byte) error {

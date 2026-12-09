@@ -24,15 +24,16 @@ type Conn struct {
 
 	// public
 
-	Backchannel bool
-	Keepalive   int    // keepalive interval in seconds, 0 - auto, -1 - disabled
-	Keyframe    string // how video tracks request keyframes
-	Media       string
-	OnClose     func() error
-	PacketSize  uint16
-	SessionName string
-	Timeout     int
-	Transport   string // custom transport support, ex. RTSP over WebSocket
+	H264Continuity bool // keep a passive H.264 RTSP track continuous across source changes
+	Backchannel    bool
+	Keepalive      int    // keepalive interval in seconds, 0 - auto, -1 - disabled
+	Keyframe       string // how video tracks request keyframes
+	Media          string
+	OnClose        func() error
+	PacketSize     uint16
+	SessionName    string
+	Timeout        int
+	Transport      string // custom transport support, ex. RTSP over WebSocket
 
 	URL *url.URL
 

@@ -130,6 +130,52 @@ func (s *Sender) WithParent(parent *Receiver) *Sender {
 	return s
 }
 
+// OnSourceChange delivers receiver replacements on the sender goroutine, in
+// order with its buffered packets. Install before attaching the sender.
+func (s *Sender) OnSourceChange(handler func(*Codec)) {
+	markers := make(map[*Packet]*Codec)
+	output := s.Output
+	s.Output = func(packet *Packet) {
+		if packet.Payload == nil {
+			s.mu.Lock()
+			codec, marker := markers[packet]
+			delete(markers, packet)
+			s.mu.Unlock()
+			if marker {
+				handler(codec)
+				return
+			}
+		}
+		output(packet)
+	}
+	s.Node.onMove = func(codec *Codec) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.buf == nil {
+			return
+		}
+		// Only this sender can enqueue under the mutex. If the buffer is
+		// full, make room for the boundary without stalling the producer.
+		marker := &Packet{}
+		markers[marker] = codec
+		select {
+		case s.buf <- marker:
+		default:
+			// Drop the superseded backlog together, including any previous
+			// boundaries, so no frame can be delivered in the wrong epoch.
+			for len(s.buf) > 0 {
+				select {
+				case stale := <-s.buf:
+					delete(markers, stale)
+					s.Drops++
+				default: // already drained by the sender
+				}
+			}
+			s.buf <- marker
+		}
+	}
+}
+
 func (s *Sender) Start() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
