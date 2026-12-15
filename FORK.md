@@ -80,6 +80,11 @@ time and numbers the remaining packets consecutively so a recorder does
 not wait for the missing packet. This cannot recover lost video. The
 default packet size for this path is 1400 bytes.
 
+After a sequence gap, the bridge allows up to 16 packets within the same
+access unit for reordering. After a damaged IDR slice, it skips
+dependent pictures until a complete IDR arrives. Recovery is passive.
+Some HomeKit cameras stop streaming when sent RTCP picture loss feedback.
+
 The outgoing H.264 and transcoded AAC clocks track monotonic elapsed time
 to prevent drift during long recordings. Small corrections are gradual
 and limited to 2%. A reconnect or a large timestamp discontinuity uses
