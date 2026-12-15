@@ -94,16 +94,16 @@ func (e *Events) SetMotion(token string, motion bool) {
 
 	msg := eventMessage{token: token, motion: motion, operation: "Changed", time: now}
 	for _, sub := range e.subs {
-		sub.push(msg)
+		sub.enqueue(msg)
+		sub.notify()
 	}
 }
 
-func (s *subscription) push(msg eventMessage) {
+func (s *subscription) enqueue(msg eventMessage) {
 	if len(s.queue) >= queueMax {
 		s.queue = s.queue[1:]
 	}
 	s.queue = append(s.queue, msg)
-	s.notify()
 }
 
 // notify wakes up all pending Pull calls of the subscription
@@ -123,7 +123,7 @@ func (e *Events) remove(id string) {
 
 func (e *Events) gc(now time.Time) {
 	for id, sub := range e.subs {
-		if now.After(sub.expires) {
+		if !now.Before(sub.expires) {
 			e.remove(id)
 		}
 	}
@@ -166,7 +166,7 @@ func (e *Events) Subscribe(ttl time.Duration) (id string, expires time.Time, ok 
 
 func (s *subscription) sync(e *Events, now time.Time) {
 	for _, token := range e.tokens {
-		s.queue = append(s.queue, eventMessage{
+		s.enqueue(eventMessage{
 			token: token, motion: e.states[token], operation: "Initialized", time: now,
 		})
 	}
@@ -177,11 +177,13 @@ func (e *Events) Sync(id string) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	now := time.Now()
+	e.gc(now)
 	sub := e.subs[id]
 	if sub == nil {
 		return false
 	}
-	sub.sync(e, time.Now())
+	sub.sync(e, now)
 	sub.notify()
 	return true
 }

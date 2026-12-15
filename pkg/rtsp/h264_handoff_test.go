@@ -93,7 +93,7 @@ func TestH264HandoffReplace(t *testing.T) {
 	out := read()
 	if out.SequenceNumber != restartIDR.SequenceNumber+1 || out.Timestamp-restartIDR.Timestamp != 3000 ||
 		!bytes.Equal(ordinary.Payload, out.Payload) || ordinary.SequenceNumber != 9 || ordinary.Timestamp != 7000 {
-		t.Fatalf("passthrough: input=%+v output=%+v", ordinary, out)
+		t.Fatalf("reassembled: input=%+v output=%+v", ordinary, out)
 	}
 }
 
@@ -116,9 +116,13 @@ func TestH264HandoffClockAndWrap(t *testing.T) {
 	h.handle(handoffPacket(202, 12, 0xabc00000, true, 0x41, 4))
 	h.handle(handoffPacket(202, 13, 0xabc00300, true, 0x65, 5))
 	h.handle(handoffPacket(202, 15, 0xabc00600, true, 0x41, 6)) // real packet loss after resync
+	if len(packets) != 8 {
+		t.Fatalf("published a frame with a sequence hole: %d packets", len(packets))
+	}
+	h.handle(handoffPacket(202, 16, 0xabc00900, true, 0x41, 7))
 	if len(packets) != 9 || packets[5].SSRC != 101 || packets[5].SequenceNumber != 3 ||
 		packets[5].Timestamp-packets[4].Timestamp != 3600000 || packets[7].Timestamp != packets[5].Timestamp ||
-		packets[8].SequenceNumber != 7 || packets[8].Timestamp-packets[7].Timestamp != 0x300 {
+		packets[8].SequenceNumber != 6 || packets[8].Timestamp-packets[7].Timestamp != 0x600 {
 		t.Fatalf("source switch timeline: %+v", packets)
 	}
 }

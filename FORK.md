@@ -65,7 +65,7 @@ homekit_client:
       webhook: http://192.168.1.2:8123/api/webhook/porch_camera   # optional
 ```
 
-## H.264 recording through a camera reconnect
+## RTSP recording through packet loss and camera reconnects
 
 `rtsp.h264_continuity` takes a list of stream names. For an RTSP client
 watching one of those streams, go2rtc keeps the same outgoing H.264 RTP
@@ -73,6 +73,17 @@ source identifier when the camera reconnects. It resumes with parameter
 sets and a keyframe, continues the packet sequence, and advances the video
 clock by the time the camera was offline. The recording can have a gap
 while the camera is offline. The option is disabled by default.
+
+For these streams, the server also assembles complete H.264 frames before
+sending them over RTSP. It drops a damaged frame, preserves the elapsed
+time and numbers the remaining packets consecutively so a recorder does
+not wait for the missing packet. This cannot recover lost video. The
+default packet size for this path is 1400 bytes.
+
+The outgoing H.264 and transcoded AAC clocks track monotonic elapsed time
+to prevent drift during long recordings. Small corrections are gradual
+and limited to 2%. A reconnect or a large timestamp discontinuity uses
+elapsed time directly. The bridge does not re-encode video.
 
 ## API examples
 

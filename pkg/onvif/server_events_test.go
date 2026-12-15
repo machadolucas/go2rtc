@@ -252,3 +252,27 @@ func TestEventsRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestEventsSyncLimits(t *testing.T) {
+	e := NewEvents()
+	e.SetMotion("cam", false)
+	id, _, ok := e.Subscribe(time.Minute)
+	require.True(t, ok)
+	for i := 0; i < queueMax*2; i++ {
+		require.True(t, e.Sync(id))
+	}
+	e.SetMotion("cam", true)
+	require.Len(t, e.subs[id].queue, queueMax)
+	require.Equal(t, "Changed", e.subs[id].queue[queueMax-1].operation)
+	e.subs[id].expires = time.Now().Add(-time.Second)
+	require.False(t, e.Sync(id))
+	require.NotContains(t, e.subs, id)
+
+	for i := 0; i < queueMax+2; i++ {
+		e.SetMotion(strconv.Itoa(i), true)
+	}
+	id, _, ok = e.Subscribe(time.Minute)
+	require.True(t, ok)
+	require.Len(t, e.subs[id].queue, queueMax)
+	require.Equal(t, strconv.Itoa(queueMax+1), e.subs[id].queue[queueMax-1].token)
+}

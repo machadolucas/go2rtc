@@ -26,10 +26,10 @@ type h264Handoff struct {
 	inputTime                     uint32
 	inputMarker                   bool
 
-	// The last complete output frame survives a receiver replacement.
-	lastFrame                        time.Time
-	outputSSRC, lastTime, timeOffset uint32
-	lastSeq, seqOffset               uint16
+	// The output clock, SSRC and sequence survive receiver replacement.
+	clock      mediaClock
+	outputSSRC uint32
+	lastSeq    uint16
 }
 
 func (h *h264Handoff) reset(codec *core.Codec) {
@@ -51,7 +51,7 @@ func (h *h264Handoff) handle(p *rtp.Packet) {
 	if h.haveInput && p.SSRC != h.inputSSRC {
 		h.reset(h.codec)
 	}
-	if h.depay != nil && h.haveInput {
+	if h.haveInput {
 		newTime := h.inputTime != p.Timestamp
 		if newTime {
 			h.skipFrame = false
@@ -67,31 +67,22 @@ func (h *h264Handoff) handle(p *rtp.Packet) {
 	if h.skipFrame {
 		return
 	}
-	if h.depay != nil {
-		if h.waiting && len(p.Payload) != 0 {
-			// A source may send complete, unmarked parameter sets on a
-			// separate timestamp. Keep them across depacketizer resets.
-			switch p.Payload[0] & 31 {
-			case h264.NALUTypeSPS, h264.NALUTypePPS:
-				h.cacheSet(p.Payload)
-			case 24: // STAP-A
-				unpack := codecs.H264Packet{IsAVC: true}
-				if data, err := unpack.Unmarshal(p.Payload); err == nil {
-					h264.EmitNalus(data, true, h.cacheSet)
-				}
+	// A source can send unmarked parameter sets on a separate timestamp.
+	// Retain them even if the following access unit needs a fresh depayloader.
+	if h.waiting && len(p.Payload) != 0 {
+		switch p.Payload[0] & 31 {
+		case h264.NALUTypeSPS, h264.NALUTypePPS:
+			h.cacheSet(p.Payload)
+		case 24: // STAP-A
+			unpack := codecs.H264Packet{IsAVC: true}
+			if data, err := unpack.Unmarshal(p.Payload); err == nil {
+				h264.EmitNalus(data, true, h.cacheSet)
 			}
 		}
-		h.depay(p)
-		return
 	}
-
-	// Passthrough after the first IDR. Offsets preserve same-frame timing,
-	// input sequence gaps and ordinary RTP wraps. Other consumers share p.
-	out := *p
-	out.SSRC = h.outputSSRC
-	out.Timestamp += h.timeOffset
-	out.SequenceNumber += h.seqOffset
-	h.emit(&out)
+	// Continue assembling complete frames after startup. Passing an input
+	// sequence hole through TCP can stall the recorder's jitter buffer.
+	h.depay(p)
 }
 
 func (h *h264Handoff) cacheSet(nal []byte) {
@@ -113,23 +104,15 @@ func (h *h264Handoff) frame(p *rtp.Packet) {
 		if (h.playing != nil && !h.playing()) || !h264.IsKeyframe(frame) || len(h.sps) == 0 || len(h.pps) == 0 {
 			return
 		}
-		if h.lastFrame.IsZero() {
+		if h.clock.start.IsZero() {
 			h.outputSSRC = p.SSRC
 			h.lastSeq = p.SequenceNumber - 1
-		} else {
-			// Keep the real outage on the recorder's timeline. The camera's
-			// new random RTP clock can begin anywhere, including before wrap.
-			elapsed := h.now().Sub(h.lastFrame)
-			ticks := max(int64(1), elapsed.Microseconds()*90/1000)
-			h.timeOffset = h.lastTime + uint32(ticks) - p.Timestamp
 		}
 	}
 
-	// Repacketize the complete joining frame. Subsequent frames use the
-	// original camera payloads unless the client asked for a specific MTU.
 	mtu := h.mtu
 	if mtu <= 14 {
-		mtu = 1472
+		mtu = 1400
 	}
 	// Send sets as individual NALUs. An aggregate SPS/PPS may exceed the
 	// requested MTU even when each set fits; the payloader also fragments
@@ -146,23 +129,15 @@ func (h *h264Handoff) frame(p *rtp.Packet) {
 		}
 		payloads = append(payloads, pay.Payload(mtu-12, nal)...)
 	})
+	if len(payloads) == 0 {
+		return
+	}
+	ts := h.clock.stamp(h.now(), p.Timestamp, 90000, h.waiting)
 	h.waiting = false
-	seq := h.lastSeq
 	for i, payload := range payloads {
-		seq++
+		h.lastSeq++
 		out := rtp.Packet{Header: rtp.Header{Version: 2, SSRC: h.outputSSRC,
-			SequenceNumber: seq, Timestamp: p.Timestamp + h.timeOffset, Marker: i == len(payloads)-1}, Payload: payload}
-		h.emit(&out)
-	}
-	h.seqOffset = seq - p.SequenceNumber
-	if h.mtu == 0 {
-		h.depay = nil
-	}
-}
-
-func (h *h264Handoff) emit(p *rtp.Packet) {
-	h.write(p)
-	if p.Marker {
-		h.lastSeq, h.lastTime, h.lastFrame = p.SequenceNumber, p.Timestamp, h.now()
+			SequenceNumber: h.lastSeq, Timestamp: ts, Marker: i == len(payloads)-1}, Payload: payload}
+		h.write(&out)
 	}
 }

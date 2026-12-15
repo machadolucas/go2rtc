@@ -149,15 +149,16 @@ func (c *Client) GetMedias() []*core.Media {
 }
 
 func (c *Client) Start() error {
-	if c.Receivers == nil {
+	c.lateMu.Lock()
+	if len(c.Receivers) == 0 {
+		c.lateMu.Unlock()
 		return errors.New("producer without tracks")
 	}
-
 	if c.Receivers[0].Codec.Name == core.CodecJPEG {
-		return c.startMJPEG()
+		receiver := c.Receivers[0]
+		c.lateMu.Unlock()
+		return c.startMJPEG(receiver)
 	}
-
-	c.lateMu.Lock()
 	videoTrack := c.trackByKind(core.KindVideo)
 	audioTrack := c.trackByKind(core.KindAudio)
 	c.lateMu.Unlock()
@@ -185,11 +186,6 @@ func (c *Client) Start() error {
 		return err
 	}
 
-	c.srtp.AddSession(c.videoSession)
-	c.srtp.AddSession(c.audioSession)
-
-	deadline := time.NewTimer(core.ConnDeadline)
-
 	// The camera always sends video and audio with the codecs selected above.
 	// A track that a consumer asks for later is attached only if it has the
 	// same codec, otherwise the producer restarts (see late.go).
@@ -208,30 +204,52 @@ func (c *Client) Start() error {
 	restart := c.restart
 	c.lateMu.Unlock()
 
-	c.videoSession.OnReadRTP = func(packet *rtp.Packet) {
-		deadline.Reset(core.ConnDeadline)
-		if track := c.videoTrack.Load(); track != nil {
-			track.WriteRTP(packet)
-			c.Recv += len(packet.Payload)
-		}
-	}
-
-	c.audioSession.OnReadRTP = timekeeper(func(packet *rtp.Packet) {
-		deadline.Reset(core.ConnDeadline)
-		if track := c.audioTrack.Load(); track != nil {
-			track.WriteRTP(packet)
-			c.Recv += len(packet.Payload)
-		}
-	})
-
+	// Install callbacks before the SRTP listener can dispatch packets.
+	deadline := time.NewTimer(core.ConnDeadline)
+	defer deadline.Stop()
+	c.bindMedia(deadline)
+	c.srtp.AddSession(videoSession)
+	c.srtp.AddSession(audioSession)
 	select {
 	case <-deadline.C:
 	case <-restart:
-		// free the stream of the camera for the next connection
-		_ = c.stream.Close()
 	}
 
+	// A camera still sending audio may keep its only stream slot occupied.
+	// Bound the end-session request even when the network is down.
+	_ = c.hap.Conn.SetDeadline(time.Now().Add(time.Second))
+	_ = c.stream.Close()
+	_ = c.hap.Close()
 	return nil
+}
+
+// Video takes over the deadline as soon as a video track is requested,
+// including when the stream started for an audio-only transcoder.
+func (c *Client) bindMedia(deadline *time.Timer) {
+	var haveVideo bool
+	var videoTime uint32
+	c.videoSession.OnReadRTP = func(packet *rtp.Packet) {
+		if track := c.videoTrack.Load(); track != nil {
+			if !haveVideo || videoTime != packet.Timestamp {
+				deadline.Reset(core.ConnDeadline)
+				haveVideo, videoTime = true, packet.Timestamp
+			}
+			track.WriteRTP(packet)
+			c.Recv += len(packet.Payload)
+		}
+	}
+	c.audioSession.OnReadRTP = func(packet *rtp.Packet) {
+		if track := c.audioTrack.Load(); track != nil {
+			if c.videoTrack.Load() == nil {
+				deadline.Reset(core.ConnDeadline)
+			}
+			track.WriteRTP(packet)
+			c.Recv += len(packet.Payload)
+		}
+	}
+	if c.selAudio == "ELD/16000" {
+		c.audioSession.OnReadRTP = eldTimekeeper(c.audioSession.OnReadRTP)
+	}
 }
 
 func (c *Client) Stop() error {
@@ -256,8 +274,7 @@ func (c *Client) trackByKind(kind string) *core.Receiver {
 	return nil
 }
 
-func (c *Client) startMJPEG() error {
-	receiver := c.Receivers[0]
+func (c *Client) startMJPEG(receiver *core.Receiver) error {
 
 	for {
 		b, err := c.hap.GetImage(1920, 1080)
@@ -285,29 +302,27 @@ func (c *Client) srtpEndpoint() *srtp.Endpoint {
 	}
 }
 
-func timekeeper(handler core.HandlerFunc) core.HandlerFunc {
-	const sampleRate = 16000
-	const sampleSize = 480
-
-	var send time.Duration
-	var firstTime time.Time
-
+// A 16 kHz HomeKit AAC-ELD frame holds 480 samples. Sequence distance
+// includes missing frames, even when multiple packets arrive in a burst.
+// Other negotiated codecs keep their native timestamps.
+func eldTimekeeper(handler core.HandlerFunc) core.HandlerFunc {
+	var started bool
+	var last uint16
+	var timestamp uint32
 	return func(packet *rtp.Packet) {
-		now := time.Now()
-
-		if send != 0 {
-			elapsed := now.Sub(firstTime) * sampleRate / time.Second
-			if send+sampleSize > elapsed {
-				return // drop overflow frame
-			}
+		if !started {
+			started = true
+			timestamp = packet.Timestamp
 		} else {
-			firstTime = now
+			delta := int16(packet.SequenceNumber - last)
+			if delta <= 0 {
+				return // late or duplicate
+			}
+			timestamp += uint32(delta) * talkFrameSamples
 		}
-
-		send += sampleSize
-
-		packet.Timestamp = uint32(send)
-
-		handler(packet)
+		last = packet.SequenceNumber
+		out := *packet
+		out.Timestamp = timestamp
+		handler(&out)
 	}
 }

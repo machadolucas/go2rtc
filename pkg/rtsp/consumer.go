@@ -98,6 +98,9 @@ func (c *Conn) packetWriter(codec *core.Codec, channel, payloadType uint8) core.
 		case core.CodecH265:
 			handlerFunc = h265.RTPPay(c.PacketSize, handlerFunc)
 		case core.CodecAAC:
+			if c.H264Continuity && c.mode == core.ModePassiveConsumer && codec.ClockRate != 0 {
+				handlerFunc = timedAAC(codec.ClockRate, time.Now, handlerFunc)
+			}
 			handlerFunc = aac.RTPPay(handlerFunc)
 		case core.CodecJPEG:
 			handlerFunc = mjpeg.RTPPay(handlerFunc)
@@ -144,17 +147,13 @@ func (c *Conn) rtpWriter(video bool, channel, payloadType uint8) core.HandlerFun
 		clone := rtp.Packet{
 			Header: rtp.Header{
 				Version:        2,
-				Marker:         packet.Marker,
+				Marker:         packet.Marker || !video,
 				PayloadType:    payloadType,
 				SequenceNumber: packet.SequenceNumber,
 				Timestamp:      packet.Timestamp,
 				SSRC:           packet.SSRC,
 			},
 			Payload: packet.Payload,
-		}
-
-		if !video {
-			packet.Marker = true // better to have marker on all audio packets
 		}
 
 		size := rtpHdr + len(packet.Payload)
@@ -182,7 +181,7 @@ func (c *Conn) rtpWriter(video bool, channel, payloadType uint8) core.HandlerFun
 
 		n += 4 + size
 
-		if !packet.Marker || !c.playOK.Load() {
+		if !clone.Marker || !c.playOK.Load() {
 			// collect continious video packets to buffer
 			// or wait OK for PLAY command for backchannel
 			//log.Printf("[rtsp] collecting buffer ok=%t", c.playOK)
