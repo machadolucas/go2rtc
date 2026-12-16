@@ -4,10 +4,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
-	"github.com/AlexxIT/go2rtc/pkg/pcm"
+	"github.com/AlexxIT/go2rtc/pkg/exec"
 	"github.com/AlexxIT/go2rtc/pkg/shell"
+	"github.com/AlexxIT/go2rtc/pkg/transcode"
 	"github.com/pion/rtp"
 )
 
@@ -67,29 +69,24 @@ func (c *Client) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiver
 		return errors.New("homekit: talk is busy")
 	}
 
-	cmd := shell.NewCommand(c.TalkCommand)
-	stdin, err := cmd.StdinPipe()
+	cmd, err := exec.Start(shell.QuoteSplit(c.TalkCommand), exec.Options{
+		Stdin: true, Stdout: true, KillTimeout: time.Second,
+	})
 	if err != nil {
 		return err
 	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	if err = cmd.Start(); err != nil {
-		return err
+	dst := &core.Codec{Name: core.CodecPCML, ClockRate: talkSampleRate, Channels: 1, PayloadType: core.PayloadTypeRAW}
+	handler := transcode.Handler(dst, track.Codec, func(packet *rtp.Packet) {
+		_, _ = cmd.Write(packet.Payload)
+	})
+	if handler == nil {
+		_ = cmd.Close()
+		return errors.New("homekit: unsupported talk codec")
 	}
 	c.talkCmd = cmd
-
-	go c.talkReader(stdout)
-
-	dst := &core.Codec{Name: core.CodecPCML, ClockRate: talkSampleRate, Channels: 1}
-	transcode := pcm.Transcode(dst, track.Codec)
-
+	go c.talkReader(cmd)
 	sender := core.NewSender(media, track.Codec)
-	sender.Handler = func(packet *rtp.Packet) {
-		_, _ = stdin.Write(transcode(packet.Payload))
-	}
+	sender.Handler = handler
 	sender.HandleRTP(track)
 	c.Senders = append(c.Senders, sender)
 

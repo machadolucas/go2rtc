@@ -1,5 +1,7 @@
 # go2rtc fork: full-featured HomeKit cameras
 
+The current upstream base is [v1.11.0](https://github.com/AlexxIT/go2rtc/releases/tag/v1.11.0).
+
 This is a fork of [AlexxIT/go2rtc](https://github.com/AlexxIT/go2rtc). The
 branch `eve-full` adds what was missing to use a **HomeKit-only camera** (it was
 written for an Eve Outdoor Cam) as a complete camera everywhere else: UniFi

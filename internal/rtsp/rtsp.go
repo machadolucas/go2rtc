@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/AlexxIT/go2rtc/internal/app"
 	"github.com/AlexxIT/go2rtc/internal/streams"
@@ -54,7 +55,11 @@ func Init() {
 		return
 	}
 
+	streams.HandlePublisherFunc("rtsp", newPublisher)
+
 	_, Port, _ = net.SplitHostPort(address)
+
+	streams.RedirectFunc("rtsp", rtspLocation)
 
 	log.Info().Str("addr", address).Msg("[rtsp] listen")
 
@@ -80,19 +85,28 @@ func Init() {
 	}()
 }
 
-type Handler func(conn *rtsp.Conn) bool
-
-func HandleFunc(handler Handler) {
-	handlers = append(handlers, handler)
-}
-
 var Port string
 
 // internal
 
 var log zerolog.Logger
-var handlers []Handler
 var defaultMedias []*core.Media
+
+// rtspLocation expands a local stream name without redirecting regular RTSP URLs.
+func rtspLocation(source string) (string, error) {
+	name := source[5:]
+	if name == "" || strings.HasPrefix(name, "//") {
+		return "", nil
+	}
+
+	// Keep RTSP client options after the stream name.
+	name, options, _ := strings.Cut(name, "#")
+	location := "rtsp://127.0.0.1:" + Port + "/" + url.PathEscape(name)
+	if options != "" {
+		location += "#" + options
+	}
+	return location, nil
+}
 
 func rtspHandler(rawURL string) (core.Producer, error) {
 	rawURL, rawQuery, _ := strings.Cut(rawURL, "#")
@@ -106,7 +120,7 @@ func rtspHandler(rawURL string) (core.Producer, error) {
 		conn.Keepalive = core.Atoi(query.Get("keepalive"))
 		conn.Keyframe = query.Get("keyframe")
 		conn.Media = query.Get("media")
-		conn.Timeout = core.Atoi(query.Get("timeout"))
+		conn.Timeout = time.Duration(core.Atoi(query.Get("timeout"))) * time.Second
 		conn.Transport = query.Get("transport")
 	} else {
 		conn.Backchannel = true
@@ -221,10 +235,17 @@ func tcpHandler(conn *rtsp.Conn, h264Continuity []string) {
 				}
 			}
 
-			// will help to protect looping requests to same source
+			// Local producer inputs may have multiple recursive sources to
+			// exclude. Like pipe inputs, they can be opened under a producer lock.
 			conn.Connection.Source = query.Get("source")
 
-			if err := stream.AddConsumer(conn); err != nil {
+			var err error
+			if sources := query["source"]; len(sources) != 0 {
+				err = stream.AddConsumerForProducer(conn, sources)
+			} else {
+				err = stream.AddConsumer(conn)
+			}
+			if err != nil {
 				log.WithLevel(level).Err(err).Str("stream", name).Msg("[rtsp]")
 				return
 			}
@@ -248,7 +269,7 @@ func tcpHandler(conn *rtsp.Conn, h264Continuity []string) {
 
 			query := conn.URL.Query()
 			if s := query.Get("timeout"); s != "" {
-				conn.Timeout = core.Atoi(s)
+				conn.Timeout = time.Duration(core.Atoi(s)) * time.Second
 			}
 
 			log.Debug().Str("stream", name).Msg("[rtsp] new producer")
@@ -274,10 +295,8 @@ func tcpHandler(conn *rtsp.Conn, h264Continuity []string) {
 		return
 	}
 
-	for _, handler := range handlers {
-		if handler(conn) {
-			return
-		}
+	if offerPublisher(conn) {
+		return
 	}
 
 	if closer != nil {

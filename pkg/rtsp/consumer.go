@@ -1,6 +1,9 @@
 package rtsp
 
 import (
+	"errors"
+	"io"
+	"math/rand/v2"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/aac"
@@ -9,6 +12,7 @@ import (
 	"github.com/AlexxIT/go2rtc/pkg/h265"
 	"github.com/AlexxIT/go2rtc/pkg/mjpeg"
 	"github.com/AlexxIT/go2rtc/pkg/pcm"
+	"github.com/AlexxIT/go2rtc/pkg/transcode"
 	"github.com/pion/rtp"
 )
 
@@ -20,28 +24,54 @@ func (c *Conn) GetMedias() []*core.Media {
 func (c *Conn) AddTrack(media *core.Media, codec *core.Codec, track *core.Receiver) (err error) {
 	var channel byte
 
+	// Reject an unsupported audio conversion before SETUP or reconnect.
+	// AddTrack may also be called directly, outside stream negotiation.
+	if c.mode == core.ModeActiveProducer && backchannelNeedsTranscode(codec, track.Codec) &&
+		!transcode.CanTranscode(codec, track.Codec) {
+		return errors.New("rtsp: unsupported audio transcoding")
+	}
+
 	switch c.mode {
 	case core.ModeActiveProducer: // backchannel
 		c.stateMu.Lock()
 		defer c.stateMu.Unlock()
 
-		if c.state.Load() == StatePlay {
-			// try a separate session first, so the running session is not interrupted
-			if err = c.addBackchannel(media, codec, track); err == nil {
+		// A new microphone may arrive before the stream cleans up the old one.
+		c.pruneSenders()
+
+		// A previous fallback may have configured the backchannel in the
+		// main session. Disconnecting the microphone does not undo that SETUP.
+		// Channel zero is valid, so check for the presence of the map entry.
+		var configured bool
+		channel, configured = c.setupChannels[media]
+		if !configured && c.state.Load() == StatePlay {
+			// Try a separate session first to avoid interrupting video.
+			// The separate session negotiates its own output codec.
+			err = c.addBackchannel(media, track)
+			if err == nil {
 				return
 			}
 			c.Fire("RTSP backchannel session failed: " + err.Error())
 
+			// Some cameras require backchannel in the main session.
+			// Reconnect restores previously configured tracks before PLAY.
 			if err = c.Reconnect(); err != nil {
+				return
+			}
+			channel, configured = c.setupChannels[media]
+		}
+
+		if !configured {
+			if channel, err = c.SetupMedia(media); err != nil {
 				return
 			}
 		}
 
-		if channel, err = c.SetupMedia(media); err != nil {
-			return
+		// Reusing a transport in a playing session must not trigger another
+		// PLAY. A new or reconnected session still needs to start playing.
+		if c.state.Load() != StatePlay {
+			c.state.Store(StateSetup)
 		}
-
-		c.state.Store(StateSetup)
 
 	case core.ModePassiveConsumer:
 		channel = byte(len(c.Senders)) * 2
@@ -57,8 +87,14 @@ func (c *Conn) AddTrack(media *core.Media, codec *core.Codec, track *core.Receiv
 
 	// save original codec to sender (can have Codec.Name = ANY)
 	sender := core.NewSender(media, codec)
-	// important to send original codec for valid IsRTP check
-	if c.H264Continuity && c.mode == core.ModePassiveConsumer && track.Codec.Name == core.CodecH264 && track.Codec.IsRTP() {
+	// Only the active RTSP client sends transcoded backchannel audio.
+	// The passive RTSP server retains the original packetization path.
+	if c.mode == core.ModeActiveProducer {
+		sender.Handler = c.backchannelWriter(codec, track.Codec, channel)
+		if sender.Handler == nil {
+			return errors.New("rtsp: unsupported backchannel codec")
+		}
+	} else if c.H264Continuity && c.mode == core.ModePassiveConsumer && track.Codec.Name == core.CodecH264 && track.Codec.IsRTP() {
 		handoff := &h264Handoff{mtu: c.PacketSize, newWriter: func() core.HandlerFunc {
 			return c.rtpWriter(true, channel, codec.PayloadType)
 		}, now: time.Now, playing: c.playOK.Load}
@@ -66,12 +102,8 @@ func (c *Conn) AddTrack(media *core.Media, codec *core.Codec, track *core.Receiv
 		sender.Handler = handoff.handle
 		sender.OnSourceChange(handoff.reset)
 	} else {
+		// important to send original codec for valid IsRTP check
 		sender.Handler = c.packetWriter(track.Codec, channel, codec.PayloadType)
-	}
-
-	if c.mode == core.ModeActiveProducer && track.Codec.Name == core.CodecPCMA {
-		// Fix Reolink Doorbell https://github.com/AlexxIT/go2rtc/issues/331
-		sender.Handler = pcm.RepackG711(true, sender.Handler)
 	}
 
 	sender.HandleRTP(track)
@@ -80,12 +112,56 @@ func (c *Conn) AddTrack(media *core.Media, codec *core.Codec, track *core.Receiv
 	return nil
 }
 
+func backchannelNeedsTranscode(dst, src *core.Codec) bool {
+	return (pcm.BytesPerRTPTick(dst) != 0 || dst.Name == core.CodecAAC) &&
+		!transcode.SameFormat(dst, src)
+}
+
+// backchannelWriter builds the same audio pipeline for the main and separate
+// RTSP sessions. It converts samples only when the destination format differs
+// from the source. The existing sender queue serializes calls to the handler.
+func (c *Conn) backchannelWriter(dst, src *core.Codec, channel byte) core.HandlerFunc {
+	// When copying, packetWriter still needs the source's raw/RTP format.
+	wire := src
+
+	convert := backchannelNeedsTranscode(dst, src)
+	if convert {
+		// AAC is already packetized by the transcoder. PCM/G.711/G.722
+		// payloads are passed directly to the writer in the output byte order.
+		wire = dst
+		if dst.Name != core.CodecAAC {
+			// Avoid applying RTP-specific input processing (LittleToBig) again.
+			wire = dst.Clone()
+			wire.PayloadType = core.PayloadTypeRAW
+		}
+	}
+
+	// Use the actual sample format for packetization, but always use the
+	// payload type negotiated with the camera for the outgoing RTP header.
+	handler := c.packetWriter(wire, channel, dst.PayloadType)
+
+	// Apply the existing A-law workaround to the output, not the input.
+	if wire.Name == core.CodecPCMA {
+		// Fix Reolink Doorbell https://github.com/AlexxIT/go2rtc/issues/331
+		handler = pcm.RepackG711(true, handler)
+	}
+
+	// Wrap the writer last so samples are converted before repacketization.
+	// transcode.Handler generates timestamps in the output sample clock.
+	if convert {
+		handler = transcode.Handler(dst, src, handler)
+	}
+
+	return handler
+}
+
 const (
-	startVideoBuf = 32 * 1024   // 32KB
-	startAudioBuf = 2 * 1024    // 2KB
-	maxBuf        = 1024 * 1024 // 1MB
-	rtpHdr        = 12          // basic RTP header size
-	intHdr        = 4           // interleaved header size
+	startVideoBuf      = 32 * 1024   // 32KB
+	startAudioBuf      = 2 * 1024    // 2KB
+	maxBuf             = 1024 * 1024 // 1MB
+	rtpHdr             = 12          // basic RTP header size
+	intHdr             = 4           // interleaved header size
+	maxInterleavedSize = 0xFFFF
 )
 
 func (c *Conn) packetWriter(codec *core.Codec, channel, payloadType uint8) core.HandlerFunc {
@@ -97,11 +173,11 @@ func (c *Conn) packetWriter(codec *core.Codec, channel, payloadType uint8) core.
 			handlerFunc = h264.RTPPay(c.PacketSize, handlerFunc)
 		case core.CodecH265:
 			handlerFunc = h265.RTPPay(c.PacketSize, handlerFunc)
-		case core.CodecAAC:
-			if c.H264Continuity && c.mode == core.ModePassiveConsumer && codec.ClockRate != 0 {
+		case core.CodecAAC, core.CodecELD:
+			if codec.Name == core.CodecAAC && c.H264Continuity && c.mode == core.ModePassiveConsumer && codec.ClockRate != 0 {
 				handlerFunc = timedAAC(codec.ClockRate, time.Now, handlerFunc)
 			}
-			handlerFunc = aac.RTPPay(handlerFunc)
+			handlerFunc = aac.RTPPay(codec, handlerFunc)
 		case core.CodecJPEG:
 			handlerFunc = mjpeg.RTPPay(handlerFunc)
 		}
@@ -124,6 +200,8 @@ func (c *Conn) packetWriter(codec *core.Codec, channel, payloadType uint8) core.
 func (c *Conn) rtpWriter(video bool, channel, payloadType uint8) core.HandlerFunc {
 	var buf []byte
 	var n int
+
+	ssrc := rand.Uint32() | 1
 
 	if video {
 		buf = make([]byte, startVideoBuf)
@@ -156,13 +234,24 @@ func (c *Conn) rtpWriter(video bool, channel, payloadType uint8) core.HandlerFun
 			Payload: packet.Payload,
 		}
 
+		// Packetizers may leave SSRC unset. Keep a stable SSRC for this track.
+		if clone.SSRC == 0 {
+			clone.SSRC = ssrc
+		}
+
+		if len(packet.Payload) > maxInterleavedSize-rtpHdr {
+			return
+		}
+
 		size := rtpHdr + len(packet.Payload)
 
-		if l := len(buf); n+intHdr+size > l {
-			if l < maxBuf {
-				buf = append(buf, make([]byte, l)...) // double buffer size
-			} else {
+		if need := n + intHdr + size; need > len(buf) {
+			if need > maxBuf {
 				flushBuf()
+				need = intHdr + size
+			}
+			if l := len(buf); need > l {
+				buf = append(buf, make([]byte, max(l*2, need)-l)...)
 			}
 		}
 
@@ -197,16 +286,26 @@ func (c *Conn) writeInterleavedData(data []byte) error {
 		return c.write(data)
 	}
 
-	for len(data) >= 4 && data[0] == '$' {
+	for len(data) > 0 {
+		if len(data) < intHdr {
+			return io.ErrUnexpectedEOF
+		}
+		if data[0] != '$' {
+			return errors.New("invalid RTSP interleaved header")
+		}
+
 		channel := data[1]
-		size := uint16(data[2])<<8 | uint16(data[3])
-		rtpData := data[4 : 4+size]
+		size := int(data[2])<<8 | int(data[3])
+		if intHdr+size > len(data) {
+			return io.ErrUnexpectedEOF
+		}
+		rtpData := data[intHdr : intHdr+size]
 
 		if _, err := c.WriteToUDP(rtpData, channel); err != nil {
 			return err
 		}
 
-		data = data[4+size:]
+		data = data[intHdr+size:]
 	}
 
 	return nil

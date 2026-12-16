@@ -2,6 +2,7 @@ package homekit
 
 import (
 	"encoding/hex"
+	"slices"
 
 	"github.com/AlexxIT/go2rtc/pkg/aac"
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -21,8 +22,8 @@ func videoToMedia(codecs []camera.VideoCodecConfiguration) *core.Media {
 	for _, codec := range codecs {
 		for _, param := range codec.CodecParams {
 			// get best profile and level
-			profileID := core.Max(param.ProfileID)
-			level := core.Max(param.Level)
+			profileID := slices.Max(param.ProfileID)
+			level := slices.Max(param.Level)
 			profile := videoProfiles[profileID] + videoLevels[level]
 			mediaCodec := &core.Codec{
 				Name:      videoCodecs[codec.CodecType],
@@ -114,8 +115,8 @@ func trackToVideo(track *core.Receiver, video0 *camera.VideoCodecConfiguration, 
 				attrs = s
 			}
 		}
-		profileID = core.Max(video0.CodecParams[0].ProfileID)
-		level = core.Max(video0.CodecParams[0].Level)
+		profileID = slices.Max(video0.CodecParams[0].ProfileID)
+		level = slices.Max(video0.CodecParams[0].Level)
 	}
 
 	return &camera.VideoCodecConfiguration{

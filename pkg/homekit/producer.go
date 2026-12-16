@@ -10,9 +10,9 @@ import (
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
+	"github.com/AlexxIT/go2rtc/pkg/exec"
 	"github.com/AlexxIT/go2rtc/pkg/hap"
 	"github.com/AlexxIT/go2rtc/pkg/hap/camera"
-	"github.com/AlexxIT/go2rtc/pkg/shell"
 	"github.com/AlexxIT/go2rtc/pkg/srtp"
 	"github.com/pion/rtp"
 )
@@ -36,7 +36,7 @@ type Client struct {
 	TalkCommand string `json:"-"`
 
 	talkMu  sync.Mutex
-	talkCmd *shell.Command
+	talkCmd *exec.Process
 
 	// state of the started stream, see late.go
 	lateMu     sync.Mutex
