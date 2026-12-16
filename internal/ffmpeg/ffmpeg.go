@@ -17,8 +17,13 @@ import (
 	"github.com/rs/zerolog"
 )
 
+var continuityStreams []string
+
 func Init() {
 	var cfg struct {
+		RTSP struct {
+			H264Continuity []string `yaml:"h264_continuity"`
+		} `yaml:"rtsp"`
 		Mod map[string]string `yaml:"ffmpeg"`
 		Log struct {
 			Level string `yaml:"ffmpeg"`
@@ -29,6 +34,7 @@ func Init() {
 	cfg.Log.Level = "error"
 
 	app.LoadConfig(&cfg)
+	continuityStreams = cfg.RTSP.H264Continuity
 
 	log = app.GetLogger("ffmpeg")
 
@@ -258,6 +264,14 @@ func parseArgs(s string) *sourceArgs {
 			args.Input = "-i " + s
 		}
 	} else if stream := streams.Get(s); stream != nil {
+		// Keep the pre-1.11 AAC path for opted-in recorders. With the new
+		// NUT defaults, live audio decoded but Protect archived invalid AAC.
+		// Leave explicit transport choices and other conversions alone.
+		if args.Video == 0 && args.Audio == 1 && query.Get("audio") == "aac" &&
+			!query.Has("input") && !query.Has("output") && slices.Contains(continuityStreams, s) {
+			query.Set("input", "rtsp")
+			query.Set("output", "aac")
+		}
 		if input := query.Get("input"); input == "" || input == "nut" {
 			inputStream = stream
 			args.Input = inputTemplate("input", "pipe:0", query)

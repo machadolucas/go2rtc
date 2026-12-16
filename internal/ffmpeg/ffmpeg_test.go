@@ -748,3 +748,25 @@ func mockFFmpegVersion(t *testing.T) {
 	verFF, verErr = "test", nil
 	t.Cleanup(func() { verFF, verErr = oldFF, oldErr })
 }
+
+func TestRecorderAACTransport(t *testing.T) {
+	mockRTSPLocation(t)
+	const name = "test-recorder-aac"
+	if _, err := streams.New(name); err != nil {
+		t.Fatal(err)
+	}
+	old := continuityStreams
+	t.Cleanup(func() { streams.Delete(name); continuityStreams = old })
+	if args := parseArgs(name + "#audio=aac"); args.stream == nil || args.Output != defaults["output"] {
+		t.Fatal("ordinary AAC default changed")
+	}
+	continuityStreams = []string{name}
+	if args := parseArgs(name + "#audio=aac"); args == nil || args.stream != nil || !strings.Contains(args.Input, "rtsp://") || args.Output != defaults["output/aac"] {
+		t.Fatal("recorder requires RTSP input and ADTS output")
+	}
+	for _, q := range []string{"#audio=aac#input=nut", "#audio=aac#output=nut", "#audio=opus", "#video=copy#audio=aac"} {
+		if args := parseArgs(name + q); args.stream == nil || args.Output != defaults["output"] {
+			t.Errorf("unexpected recorder fallback for %s", q)
+		}
+	}
+}

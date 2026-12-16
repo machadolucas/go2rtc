@@ -2,6 +2,11 @@
 
 The current upstream base is [v1.11.0](https://github.com/AlexxIT/go2rtc/releases/tag/v1.11.0).
 
+For streams in `rtsp.h264_continuity`, the plain audio-only `#audio=aac`
+conversion keeps RTSP input and ADTS output for Protect recording compatibility.
+Explicit input or output options bypass this fallback. Verify both live and
+archived AAC after upgrades.
+
 This is a fork of [AlexxIT/go2rtc](https://github.com/AlexxIT/go2rtc). The
 branch `eve-full` adds what was missing to use a **HomeKit-only camera** (it was
 written for an Eve Outdoor Cam) as a complete camera everywhere else: UniFi
