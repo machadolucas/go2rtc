@@ -11,6 +11,7 @@ import (
 	"github.com/AlexxIT/go2rtc/internal/ffmpeg/device"
 	"github.com/AlexxIT/go2rtc/internal/ffmpeg/hardware"
 	"github.com/AlexxIT/go2rtc/internal/ffmpeg/virtual"
+	"github.com/AlexxIT/go2rtc/internal/mpeg"
 	"github.com/AlexxIT/go2rtc/internal/streams"
 	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/AlexxIT/go2rtc/pkg/ffmpeg"
@@ -35,6 +36,9 @@ func Init() {
 
 	app.LoadConfig(&cfg)
 	continuityStreams = cfg.RTSP.H264Continuity
+	if len(continuityStreams) > 0 {
+		mpeg.RegisterADTS()
+	}
 
 	log = app.GetLogger("ffmpeg")
 

@@ -2,6 +2,7 @@ package mpeg
 
 import (
 	"net/http"
+	"sync"
 
 	"github.com/AlexxIT/go2rtc/internal/api"
 	"github.com/AlexxIT/go2rtc/internal/streams"
@@ -14,16 +15,21 @@ import (
 	"github.com/AlexxIT/go2rtc/pkg/xnet"
 )
 
-func Init() {
-	format.Register(annexb.StartCode, func(rd core.PeekReader) (core.Producer, error) {
-		return mpeg.Open(rd)
-	})
+// RegisterADTS enables FFmpeg AAC pipe input independently of the MPEG HTTP endpoints.
+var RegisterADTS = sync.OnceFunc(func() {
 	format.Register("\xff\xf1", func(rd core.PeekReader) (core.Producer, error) {
 		return aac.Open(rd)
 	})
 	format.Register("\xff\xf9", func(rd core.PeekReader) (core.Producer, error) {
 		return aac.Open(rd)
 	})
+})
+
+func Init() {
+	format.Register(annexb.StartCode, func(rd core.PeekReader) (core.Producer, error) {
+		return mpeg.Open(rd)
+	})
+	RegisterADTS()
 	format.Register("\x47", func(rd core.PeekReader) (core.Producer, error) {
 		return mpegts.Open(rd)
 	})
